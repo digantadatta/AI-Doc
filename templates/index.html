@@ -64,6 +64,9 @@
                         <a class="nav-link active" aria-current="page" href="#">Home</a>
                     </li>
                     <li class="nav-item">
+                        <a class="nav-link" href="/agent">AI Agent</a>
+                    </li>
+                    <li class="nav-item">
                         <a class="nav-link" href="/about">About</a>
                     </li>
                     <li class="nav-item">
@@ -86,6 +89,12 @@
 
     <!-- Main content -->
     <h1 class="mt-4 my-4 text-center">AI DOC</h1>
+    <div class="container">
+        <div class="alert alert-primary d-flex flex-wrap align-items-center justify-content-between gap-2" role="note">
+            <span><strong>New: Agentic AI Doc.</strong> Describe your symptoms in plain words and let the AI agent ask follow-up questions, check urgency and explain the model's results.</span>
+            <a class="btn btn-primary btn-sm" href="/agent">Chat with the agent</a>
+        </div>
+    </div>
     <div class="container my-4 p-4" style="background: #f8f9fa; border-radius: 15px;">
         <form action="/predict" method="post">
             <div class="form-group">
