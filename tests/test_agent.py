@@ -1,14 +1,14 @@
-"""Tests for the agent tools, the agent loop (with a fake Claude client) and the API endpoint.
+"""Tests for the agent tools, the agent loop (with a fake Qwen client) and the API endpoint.
 
-None of these call the real Claude API.
+None of these call a real model.
 """
 import json
 import os
 import sys
 from types import SimpleNamespace
 
-import anthropic
 import httpx2
+import openai
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -67,55 +67,78 @@ def test_assess_urgency_levels():
 
 # --- tools -----------------------------------------------------------------
 
-def test_tools_return_json():
-    out = json.loads(agent.predict_condition.call({"symptoms": ["itching", "skin_rash"]}))
+def test_run_tool_returns_json_and_handles_bad_input():
+    out = json.loads(agent.run_tool("predict_condition", json.dumps({"symptoms": ["itching", "skin_rash"]})))
     assert out["top_conditions"][0]["condition"]
-    err = json.loads(agent.predict_condition.call({"symptoms": ["bogus"]}))
-    assert "error" in err
-    urg = json.loads(agent.assess_urgency.call({"symptoms": ["chest_pain", "bogus"]}))
+    assert "error" in json.loads(agent.run_tool("predict_condition", json.dumps({"symptoms": ["bogus"]})))
+    urg = json.loads(agent.run_tool("assess_urgency", {"symptoms": "chest_pain, bogus"}))
     assert urg["level"] == "emergency" and urg["ignored_unknown_symptoms"] == ["bogus"]
-    det = json.loads(agent.get_condition_details.call({"condition": "Malaria"}))
+    det = json.loads(agent.run_tool("get_condition_details", json.dumps({"condition": "Malaria"})))
     assert det["condition"] == "Malaria"
+    assert "error" in json.loads(agent.run_tool("nope", "{}"))
+    assert "error" in json.loads(agent.run_tool("match_symptoms", "{not json"))
+    assert "error" in json.loads(agent.run_tool("get_condition_details", "{}"))
+
+
+def test_tool_schemas_cover_every_function():
+    names = {t["function"]["name"] for t in agent.TOOLS}
+    assert names == set(agent.TOOL_FUNCTIONS)
+
+
+def test_clean_strips_qwen_thinking():
+    assert agent._clean("<think>hidden reasoning</think>\nSee a doctor.") == "See a doctor."
 
 
 # --- agent loop with a fake client ----------------------------------------
 
-def _msg(blocks, stop_reason):
-    return SimpleNamespace(content=blocks, stop_reason=stop_reason)
+def _response(content=None, tool_calls=None):
+    message = SimpleNamespace(content=content, tool_calls=tool_calls)
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+
+def _call(call_id, name, arguments):
+    return SimpleNamespace(id=call_id, function=SimpleNamespace(name=name, arguments=json.dumps(arguments)))
 
 
 class FakeClient:
-    def __init__(self, messages):
-        self.calls = []
+    def __init__(self, responses):
+        self.requests = []
+        self._responses = iter(responses)
         outer = self
 
-        class _Messages:
-            def tool_runner(self, **kwargs):
-                outer.calls.append(kwargs)
-                return iter(messages)
+        class _Completions:
+            def create(self, **kwargs):
+                outer.requests.append(json.loads(json.dumps(kwargs)))
+                return next(outer._responses)
 
-        self.beta = SimpleNamespace(messages=_Messages())
-
-
-def test_run_agent_collects_steps_and_reply():
-    tool_use = SimpleNamespace(type="tool_use", name="match_symptoms", input={"descriptions": ["rash"]})
-    text = SimpleNamespace(type="text", text="This could be a fungal infection. Please see a doctor.")
-    client = FakeClient([_msg([tool_use], "tool_use"), _msg([text], "end_turn")])
-
-    result = agent.run_agent([{"role": "user", "content": "I have a rash"}], client=client)
-
-    assert result["reply"].startswith("This could be")
-    assert result["steps"] == [{"tool": "match_symptoms", "input": {"descriptions": ["rash"]}}]
-    call = client.calls[0]
-    assert call["model"] == agent.MODEL
-    assert call["fallbacks"] == "default"
-    assert len(call["tools"]) == 4
+        self.chat = SimpleNamespace(completions=_Completions())
 
 
-def test_run_agent_handles_refusal():
-    client = FakeClient([_msg([], "refusal")])
-    result = agent.run_agent([{"role": "user", "content": "hi"}], client=client)
-    assert result["reply"] == agent.REFUSAL_REPLY
+def test_run_agent_runs_tools_then_replies():
+    client = FakeClient([
+        _response(tool_calls=[_call("c1", "match_symptoms", {"descriptions": ["itchy skin", "rash"]})]),
+        _response(tool_calls=[_call("c2", "predict_condition", {"symptoms": ["itching", "skin_rash"]})]),
+        _response(content="<think>x</think>This could be a fungal infection. Please see a doctor."),
+    ])
+
+    result = agent.run_agent([{"role": "user", "content": "itchy skin and a rash"}], client=client)
+
+    assert result["reply"] == "This could be a fungal infection. Please see a doctor."
+    assert [s["tool"] for s in result["steps"]] == ["match_symptoms", "predict_condition"]
+    first, last = client.requests[0], client.requests[-1]
+    assert first["model"] == agent.MODEL and len(first["tools"]) == 4
+    assert first["messages"][0]["role"] == "system"
+    tool_msgs = [m for m in last["messages"] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["c1", "c2"]
+    assert json.loads(tool_msgs[1]["content"])["top_conditions"][0]["condition"] == "Fungal infection"
+
+
+def test_run_agent_stops_after_max_steps():
+    looping = [_response(tool_calls=[_call(f"c{i}", "match_symptoms", {"descriptions": ["rash"]})])
+               for i in range(agent.MAX_AGENT_STEPS)]
+    result = agent.run_agent([{"role": "user", "content": "rash"}], client=FakeClient(looping))
+    assert "too many steps" in result["reply"]
+    assert len(result["steps"]) == agent.MAX_AGENT_STEPS
 
 
 # --- Flask endpoint --------------------------------------------------------
@@ -144,21 +167,25 @@ def test_api_returns_agent_result(client, monkeypatch):
     assert resp.get_json() == {"reply": "ok", "steps": []}
 
 
-def test_api_without_any_credentials(client, monkeypatch):
-    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", os.path.join(os.path.dirname(__file__), "no-such-config"))
-    resp = client.post("/api/agent", json={"messages": [{"role": "user", "content": "hi"}]})
-    assert resp.status_code == 503
-    assert "ANTHROPIC_API_KEY" in resp.get_json()["error"]
+def _request():
+    return httpx2.Request("POST", "http://localhost:11434/v1/chat/completions")
 
 
-def test_api_reports_missing_key(client, monkeypatch):
+def test_api_reports_ollama_not_running(client, monkeypatch):
     def boom(history):
-        request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
-        raise anthropic.AuthenticationError("bad key", response=httpx2.Response(401, request=request), body=None)
+        raise openai.APIConnectionError(request=_request())
 
     monkeypatch.setattr(agent, "run_agent", boom)
     resp = client.post("/api/agent", json={"messages": [{"role": "user", "content": "hi"}]})
     assert resp.status_code == 503
-    assert "ANTHROPIC_API_KEY" in resp.get_json()["error"]
+    assert "Ollama" in resp.get_json()["error"]
+
+
+def test_api_reports_missing_model(client, monkeypatch):
+    def boom(history):
+        raise openai.NotFoundError("model not found", response=httpx2.Response(404, request=_request()), body=None)
+
+    monkeypatch.setattr(agent, "run_agent", boom)
+    resp = client.post("/api/agent", json={"messages": [{"role": "user", "content": "hi"}]})
+    assert resp.status_code == 503
+    assert "ollama pull" in resp.get_json()["error"]

@@ -1,6 +1,6 @@
 import os
 
-import anthropic
+import openai
 from flask import Flask, jsonify, render_template, request
 
 import agent
@@ -89,18 +89,19 @@ def agent_api():
         return jsonify({"error": error}), 400
     try:
         result = agent.run_agent(history)
-    except (agent.AgentNotConfigured, anthropic.AuthenticationError):
-        return jsonify({"error": "The AI agent is not configured. Set ANTHROPIC_API_KEY on the server."}), 503
-    except anthropic.RateLimitError:
+    except openai.APITimeoutError:
+        return jsonify({"error": "Qwen took too long to answer. Please try again."}), 504
+    except openai.APIConnectionError:
+        return jsonify({"error": "Could not reach the Qwen model. Start Ollama (or set QWEN_BASE_URL) and try again."}), 503
+    except openai.NotFoundError:
+        return jsonify({"error": f"Model '{agent.MODEL}' was not found. Run 'ollama pull {agent.MODEL}' or set QWEN_MODEL."}), 503
+    except openai.AuthenticationError:
+        return jsonify({"error": "The Qwen endpoint rejected the API key. Check QWEN_API_KEY."}), 503
+    except openai.RateLimitError:
         return jsonify({"error": "The AI agent is busy right now. Please try again in a minute."}), 429
-    except anthropic.APIConnectionError:
-        return jsonify({"error": "Could not reach the AI service. Please try again."}), 503
-    except anthropic.APIStatusError as exc:
-        app.logger.warning("Claude API error %s", exc.status_code)
+    except openai.APIStatusError as exc:
+        app.logger.warning("Qwen API error %s", exc.status_code)
         return jsonify({"error": "The AI service returned an error. Please try again."}), 502
-    except anthropic.AnthropicError:
-        # e.g. no credentials configured at all
-        return jsonify({"error": "The AI agent is not configured. Set ANTHROPIC_API_KEY on the server."}), 503
     return jsonify(result)
 
 
