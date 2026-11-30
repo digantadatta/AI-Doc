@@ -62,14 +62,14 @@ AI-Doc/
 │   └── Medicine Recommendation System.ipynb   # training notebook
 ├── static/img.png          # logo image
 ├── templates/              # index, about, contact, developer, blog pages
-└── ci-workflow/ci.yml      # CI workflow; move to .github/workflows/ to enable
+└── .github/workflows/ci.yml
 ```
 
 Routes: `/` (home), `/predict` (GET/POST), `/about`, `/contact`, `/developer`, `/blog`.
 
 ## Continuous integration
 
-A GitHub Actions workflow is provided in `ci-workflow/ci.yml`. To enable it, move it to `.github/workflows/ci.yml` (`git mv ci-workflow/ci.yml .github/workflows/ci.yml`). It installs the dependencies, byte-compiles `main.py`, runs flake8 for syntax errors/undefined names, and runs a smoke test that loads the app and requests each page and the prediction endpoint.
+GitHub Actions (`.github/workflows/ci.yml`) installs the dependencies, byte-compiles `main.py`, runs flake8 for syntax errors/undefined names, and runs a smoke test that loads the app and requests each page and the prediction endpoint.
 
 ## Limitations
 
